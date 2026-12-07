@@ -2007,9 +2007,207 @@
 			return apply_filters('ttbm_ticket_availability_info', $availability_info, $tour_id, $tour_date, $ticket_type_name);
 		}
 		/**
+		 * Whether a posted departure is one the tour's schedule still sells.
+		 *
+		 * The date picker and the time slot chips are drawn from get_date() and
+		 * get_time(), so this checks the request against the same two seams: the
+		 * booking window, off days and off dates, the registration end date, the
+		 * stop-sale hours and Pro's Schedule Planner all apply to a crafted or
+		 * stale request exactly as they do in the browser.
+		 *
+		 * When the day has departure times the request must name one of them.
+		 * Sold seats are counted per exact date-time, so a date without a time or
+		 * a time that is not a slot would be counted in a bucket of its own and
+		 * never against the slot's capacity.
+		 *
+		 * For the same reason the request must spell the departure exactly as
+		 * the booking form does (TTBM_Booking::normalize_tour_date()): seats and
+		 * extra services are stored under the posted string and matched on it
+		 * later, so "10:00:30", "T10:00", another date format or a timezone
+		 * suffix would pass here as the real departure and then never be counted.
+		 *
+		 * @param int    $tour_id
+		 * @param string $date Y-m-d, or Y-m-d H:i for a timed departure.
+		 * @return true|WP_Error
+		 */
+		public static function validate_booking_date($tour_id, $date) {
+			$tour_id = (int) $tour_id;
+			$date = is_scalar($date) ? trim((string) $date) : '';
+			$error = new WP_Error('ttbm_invalid_date', esc_html__('The selected date or time is not available for booking. Please choose another departure.', 'tour-booking-manager'));
+			$timestamp = '' !== $date ? strtotime($date) : false;
+			$result = $error;
+			if ($tour_id && false !== $timestamp) {
+				$day = gmdate('Y-m-d', $timestamp);
+				$time = gmdate('H:i', $timestamp);
+				$has_time = (bool) preg_match('/\d{1,2}:\d{2}/', $date);
+				$canonical = $has_time ? $day . ' ' . $time : $day;
+				if ($date === $canonical && isset(self::get_bookable_days($tour_id)[$day])) {
+					$times = self::get_bookable_times($tour_id, $day);
+					if (empty($times)) {
+						$result = $has_time ? $error : true;
+					} elseif ($has_time && isset($times[$time])) {
+						$result = true;
+						/* get_date() applies the stop-sale hours to the day's first open
+						   departure; each later slot needs its own check. A fixed tour
+						   sells until its registration end date, which get_date() checks. */
+						if (self::get_travel_type($tour_id) !== 'fixed') {
+							$now = strtotime(current_time('Y-m-d H:i:s'));
+							if ($now > strtotime(self::reduce_stop_sale_hours($day . ' ' . $time))) {
+								$result = $error;
+							}
+						}
+					}
+				}
+			}
+			return apply_filters('ttbm_validate_booking_date', $result, $tour_id, $date);
+		}
+		/** Departure days get_date() still offers, as a Y-m-d lookup map. */
+		private static function get_bookable_days($tour_id): array {
+			$dates = self::get_date($tour_id);
+			if (is_array($dates) && array_key_exists('date', $dates)) {
+				$dates = array($dates['date']); // A fixed tour returns a descriptor, not a list.
+			}
+			$days = array();
+			foreach ((array) $dates as $value) {
+				$timestamp = is_scalar($value) && '' !== (string) $value ? strtotime((string) $value) : false;
+				if (false !== $timestamp) {
+					$days[gmdate('Y-m-d', $timestamp)] = true;
+				}
+			}
+			return $days;
+		}
+		/** Departure times get_time() still offers on one day, as an H:i lookup map. */
+		private static function get_bookable_times($tour_id, $day): array {
+			$times = self::get_time($tour_id, $day);
+			$list = array();
+			foreach (is_array($times) ? $times : array($times) as $time) {
+				$value = self::normalize_time_value($time);
+				$timestamp = '' !== $value ? strtotime($day . ' ' . $value) : false;
+				if (false !== $timestamp) {
+					$list[gmdate('H:i', $timestamp)] = true;
+				}
+			}
+			return $list;
+		}
+		/**
+		 * Check hotel stays against the rooms each hotel still has free.
+		 *
+		 * Stays passed together that overlap at the same hotel compete for the
+		 * same rooms, so a cart cannot split one over-capacity request into lines
+		 * that each look fine on their own.
+		 *
+		 * @param array $requests List of array{hotel_id:int, check_in:string,
+		 *                        check_out:string, rooms:array<string,int>} where
+		 *                        rooms maps a room name to the quantity asked for.
+		 * @return true|WP_Error
+		 */
+		public static function validate_hotel_room_requests(array $requests) {
+			$today = current_time('Y-m-d');
+			$stays = array();
+			foreach ($requests as $request) {
+				$hotel_id = absint($request['hotel_id'] ?? 0);
+				$dates = TTBM_Global_Function::parse_date_range_string(($request['check_in'] ?? '') . ' - ' . ($request['check_out'] ?? ''));
+				if (!$hotel_id || 'ttbm_hotel' !== get_post_type($hotel_id) || !$dates || $dates[1] <= $dates[0]) {
+					return new WP_Error('ttbm_invalid_hotel', esc_html__('Please select a valid hotel and date range.', 'tour-booking-manager'));
+				}
+				if ($dates[0] < $today) {
+					return new WP_Error('ttbm_past_check_in', esc_html__('The check-in date has already passed. Please choose new dates.', 'tour-booking-manager'));
+				}
+				$rooms = array();
+				foreach ((array) ($request['rooms'] ?? array()) as $name => $qty) {
+					$key = TTBM_Global_Function::hotel_room_name_key($name);
+					$qty = absint($qty);
+					if ('' !== $key && $qty > 0) {
+						$rooms[$key] = ($rooms[$key] ?? 0) + $qty;
+					}
+				}
+				$stays[] = array('hotel_id' => $hotel_id, 'check_in' => $dates[0], 'check_out' => $dates[1], 'rooms' => $rooms);
+			}
+			foreach ($stays as $stay) {
+				if (empty($stay['rooms'])) {
+					continue;
+				}
+				$available = array();
+				foreach ((array) TTBM_Global_Function::ttbm_get_full_room_ticket_info($stay['hotel_id'], $stay['check_in'], $stay['check_out']) as $room) {
+					$key = TTBM_Global_Function::hotel_room_name_key($room['ttbm_hotel_room_name'] ?? '');
+					if ('' !== $key) {
+						$available[$key] = ($available[$key] ?? 0) + max(0, (int) ($room['available'] ?? 0));
+					}
+				}
+				foreach ($stay['rooms'] as $key => $qty) {
+					if (!isset($available[$key])) {
+						return new WP_Error('ttbm_invalid_room', esc_html__('One or more selected rooms are invalid.', 'tour-booking-manager'));
+					}
+					$wanted = 0;
+					foreach ($stays as $other) {
+						if ($other['hotel_id'] === $stay['hotel_id'] && $other['check_in'] < $stay['check_out'] && $other['check_out'] > $stay['check_in']) {
+							$wanted += $other['rooms'][$key] ?? 0;
+						}
+					}
+					if ($wanted > $available[$key]) {
+						return new WP_Error('ttbm_room_unavailable', esc_html__('One or more selected rooms are no longer available for these dates.', 'tour-booking-manager'));
+					}
+				}
+			}
+			return true;
+		}
+		/**
+		 * Room request of a tour + hotel booking in the shape
+		 * validate_hotel_room_requests() takes, or null when there is no hotel.
+		 * The rooms are the ticket rows: each ticket name is a room name.
+		 */
+		public static function hotel_request_from_booking($hotel_info, $ticket_info) {
+			$hotel_id = is_array($hotel_info) ? absint($hotel_info['hotel_id'] ?? 0) : 0;
+			if (!$hotel_id) {
+				return null;
+			}
+			$rooms = array();
+			foreach ((array) $ticket_info as $ticket) {
+				$name = is_array($ticket) && isset($ticket['ticket_name']) && is_scalar($ticket['ticket_name']) ? (string) $ticket['ticket_name'] : '';
+				$qty = is_array($ticket) ? absint($ticket['ticket_qty'] ?? 0) : 0;
+				if ('' !== $name && $qty > 0) {
+					$rooms[$name] = ($rooms[$name] ?? 0) + $qty;
+				}
+			}
+			return array(
+				'hotel_id' => $hotel_id,
+				'check_in' => (string) ($hotel_info['ttbm_checkin_date'] ?? ''),
+				'check_out' => (string) ($hotel_info['ttbm_checkout_date'] ?? ''),
+				'rooms' => $rooms,
+			);
+		}
+		/**
+		 * Whether a user may give a ticket or room a price of zero.
+		 *
+		 * A zero price confirms a booking with no payment step, which is a store
+		 * decision. Tours and hotels use the post capabilities, so Authors can
+		 * publish their own; WooCommerce only lets store managers publish
+		 * products. Sites where authors legitimately sell free tours can widen
+		 * this with the `ttbm_user_can_set_free_price` filter.
+		 */
+		public static function user_can_set_free_price($user_id = 0): bool {
+			$user_id = $user_id ? (int) $user_id : get_current_user_id();
+			$can = $user_id > 0 && (user_can($user_id, 'manage_options') || user_can($user_id, 'publish_products'));
+			return (bool) apply_filters('ttbm_user_can_set_free_price', $can, $user_id);
+		}
+		/**
+		 * Whether a regular/sale price pair makes a ticket or room free, read the
+		 * way get_price_by_name() reads it: a sale price replaces the regular
+		 * price whenever it is non-empty and not "0" (so "0.00" counts).
+		 */
+		public static function is_free_price_pair($regular_price, $sale_price = ''): bool {
+			$regular_price = is_scalar($regular_price) ? trim((string) $regular_price) : '';
+			$sale_price = is_scalar($sale_price) ? trim((string) $sale_price) : '';
+			if ($sale_price && is_numeric($sale_price)) {
+				return (float) $sale_price <= 0;
+			}
+			return '' !== $regular_price && is_numeric($regular_price) && (float) $regular_price <= 0;
+		}
+		/**
 		 * Recheck requested tickets against live inventory, including duplicate rows
-		 * and shared pools. Used by WooCommerce and both standalone checkouts.
-		 * Hotel room inventory is handled by the hotel booking flow.
+		 * and shared pools, and each departure against the schedule
+		 * (validate_booking_date()). Used by WooCommerce and both standalone
+		 * checkouts. Hotel rooms are checked by validate_hotel_room_requests().
 		 *
 		 * @return true|WP_Error
 		 */
@@ -2019,12 +2217,20 @@
 			}
 			self::flush_booking_request_cache();
 			$requested = array();
+			$checked_dates = array();
 			foreach ((array) $ticket_info as $ticket) {
 				$qty = max(0, (int) ($ticket['ticket_qty'] ?? 0));
 				if ($qty < 1) {
 					continue;
 				}
 				$date = (string) ($ticket['ttbm_date'] ?? '');
+				if (!isset($checked_dates[$date])) {
+					$date_check = self::validate_booking_date($tour_id, $date);
+					if (is_wp_error($date_check)) {
+						return $date_check;
+					}
+					$checked_dates[$date] = true;
+				}
 				$timestamp = strtotime($date);
 				if (false === $timestamp) {
 					return new WP_Error('ttbm_invalid_date', esc_html__('Please select a valid departure date.', 'tour-booking-manager'));
@@ -2053,6 +2259,145 @@
 				}
 			}
 			return true;
+		}
+		/**
+		 * Check booking lines against live inventory together, so lines that
+		 * share a departure, a ticket pool or a hotel's rooms count against each
+		 * other. Used for the cart and again, under the booking lock, right
+		 * before a checkout writes its booking rows.
+		 *
+		 * @param array $lines Each line is either a tour booking,
+		 *                     array{tour_id:int, ticket_info:array, hotel_info:array, date:string},
+		 *                     or a hotel-only booking, array{hotel_request:array}
+		 *                     in the shape validate_hotel_room_requests() takes.
+		 * @return WP_Error[] One error per failed check, in the order the checks
+		 *                    ran; empty when everything is still available.
+		 */
+		public static function validate_booking_inventory(array $lines): array {
+			$errors = array();
+			$requested = array();
+			$hotel_requests = array();
+			foreach ($lines as $line) {
+				if (isset($line['hotel_request'])) {
+					$hotel_requests[] = $line['hotel_request'];
+					continue;
+				}
+				$tour_id = (int) ($line['tour_id'] ?? 0);
+				if (!$tour_id) {
+					continue;
+				}
+				$tickets = (array) ($line['ticket_info'] ?? array());
+				if ('hotel' === self::get_tour_type($tour_id)) {
+					$hotel_request = self::hotel_request_from_booking($line['hotel_info'] ?? array(), $tickets);
+					if ($hotel_request) {
+						$hotel_requests[] = $hotel_request;
+					}
+				}
+				// A line with no tickets (extra services only) still books a departure.
+				if (empty($tickets) && 'general' === self::get_tour_type($tour_id)) {
+					$date_check = self::validate_booking_date($tour_id, (string) ($line['date'] ?? ''));
+					if (is_wp_error($date_check)) {
+						$errors[] = $date_check;
+					}
+				}
+				foreach ($tickets as $ticket) {
+					$ticket['ttbm_date'] = $ticket['ttbm_date'] ?? ($line['date'] ?? '');
+					$requested[$tour_id][] = $ticket;
+				}
+			}
+			foreach ($requested as $tour_id => $tickets) {
+				$result = self::validate_ticket_availability($tour_id, $tickets);
+				if (is_wp_error($result)) {
+					$errors[] = $result;
+				}
+			}
+			if (!empty($hotel_requests)) {
+				$result = self::validate_hotel_room_requests($hotel_requests);
+				if (is_wp_error($result)) {
+					$errors[] = $result;
+				}
+			}
+			return $errors;
+		}
+		/** How many acquire_booking_lock() calls this request has not released yet. */
+		private static $booking_lock_depth = 0;
+		/** Whether this request holds the database lock (false when the database has none). */
+		private static $booking_lock_held = false;
+		/**
+		 * Hold the booking lock while a checkout checks seats and writes them.
+		 *
+		 * Seats are counted from the booking rows, so a seat is taken only once
+		 * its row exists. Two checkouts that both checked before either wrote
+		 * would both pass and sell the same seat. Every checkout therefore
+		 * re-checks and writes its rows while holding this lock. It is one lock
+		 * for the whole site because hotel rooms and ticket pools are shared
+		 * across tours and a WooCommerce order can hold several tours.
+		 *
+		 * It is a MySQL / MariaDB named lock: the database releases it by itself
+		 * if the request dies. On a database without named locks the checkout
+		 * carries on without one, as before. Nested calls in one request share
+		 * the lock; every successful call needs its release_booking_lock().
+		 *
+		 * Taking the lock also drops cached booking reads, so the re-check sees
+		 * rows that other requests wrote in the meantime.
+		 *
+		 * @return true|WP_Error WP_Error when other checkouts kept the lock past
+		 *                       the timeout (`ttbm_booking_lock_timeout`, seconds).
+		 */
+		public static function acquire_booking_lock() {
+			if (self::$booking_lock_depth > 0) {
+				self::$booking_lock_depth++;
+				self::refresh_booking_reads();
+				return true;
+			}
+			global $wpdb;
+			// Under replication (HyperDB, LudicrousDB) the lock and the re-check must use the primary.
+			if (method_exists($wpdb, 'send_reads_to_masters')) {
+				$wpdb->send_reads_to_masters();
+			}
+			$timeout = max(0, (int) apply_filters('ttbm_booking_lock_timeout', 10));
+			$suppress = $wpdb->suppress_errors(true);
+			$got = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, %d)', self::booking_lock_name(), $timeout));
+			$wpdb->suppress_errors($suppress);
+			// '1' = held, '0' = still held by another request after the timeout, null = no named locks.
+			if (null !== $got && '1' !== (string) $got) {
+				return new WP_Error('ttbm_booking_busy', esc_html__('Many bookings are being made right now. Please try again in a moment.', 'tour-booking-manager'));
+			}
+			self::$booking_lock_depth = 1;
+			self::$booking_lock_held = null !== $got;
+			self::refresh_booking_reads();
+			return true;
+		}
+		/** Release one successful acquire_booking_lock(). */
+		public static function release_booking_lock(): void {
+			if (self::$booking_lock_depth < 1) {
+				return;
+			}
+			self::$booking_lock_depth--;
+			if (self::$booking_lock_depth > 0) {
+				return;
+			}
+			if (self::$booking_lock_held) {
+				global $wpdb;
+				$suppress = $wpdb->suppress_errors(true);
+				$wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', self::booking_lock_name()));
+				$wpdb->suppress_errors($suppress);
+			}
+			self::$booking_lock_held = false;
+		}
+		/** Named locks are server-wide, so the name carries this site's database and table prefix. */
+		private static function booking_lock_name(): string {
+			global $wpdb;
+			return 'ttbm_booking_' . md5((defined('DB_NAME') ? DB_NAME : '') . '|' . $wpdb->prefix);
+		}
+		/**
+		 * Make the next availability reads go to the database. WP_Query caches
+		 * the booking queries for this request under the posts `last_changed`
+		 * salt, which rows written by other requests do not change here.
+		 */
+		private static function refresh_booking_reads(): void {
+			wp_cache_set_posts_last_changed();
+			self::flush_booking_request_cache();
 		}
 		
 		public static function get_stock_status($available_qty, $total_capacity) {
@@ -2957,6 +3302,7 @@
 				}
 				$args = array(
 					'post_type' => 'ttbm_tour', // Change to your post type if needed
+					'post_status' => 'publish',
 					'posts_per_page' => -1,
 					'fields' => 'ids', // Only return post IDs
 					'meta_query' => array(
@@ -2984,6 +3330,7 @@
 			public static function get_city_place_ids_with_post_ids($num_of_places = 0) {
 				$args = [
 					'post_type' => 'ttbm_tour',
+					'post_status' => 'publish',
 					'posts_per_page' => -1,
 					'meta_query' => [
 						[

@@ -26,6 +26,69 @@
 				//*******************//
 				//*******************//
 				add_action('ttbm_wc_order_status_change', array($this, 'wc_order_status_change'), 10, 3);
+				/*
+				 * Trashing or deleting an order changes no order status, so the
+				 * booking rows kept holding their seats. The data store fires the
+				 * woocommerce_* hooks; the legacy order list trashes the post directly.
+				 */
+				add_action('woocommerce_trash_order', array($this, 'release_trashed_order'));
+				add_action('woocommerce_before_delete_order', array($this, 'release_trashed_order'));
+				add_action('woocommerce_untrash_order', array($this, 'restore_untrashed_order'));
+				add_action('trashed_post', array($this, 'release_trashed_order_post'));
+				add_action('before_delete_post', array($this, 'release_trashed_order_post'));
+				add_action('untrashed_post', array($this, 'restore_untrashed_order_post'));
+			}
+			/**
+			 * Set ttbm_order_status on every booking and extra-service row of an
+			 * order -- the value the seat and service counts read.
+			 */
+			public static function set_order_booking_status($order_id, $status): void {
+				$order_id = absint($order_id);
+				if (!$order_id || '' === (string) $status) {
+					return;
+				}
+				foreach (array('ttbm_booking', 'ttbm_service_booking') as $post_type) {
+					$booking_ids = get_posts(array(
+						'post_type' => $post_type,
+						'post_status' => 'any',
+						'posts_per_page' => -1,
+						'fields' => 'ids',
+						'no_found_rows' => true,
+						'meta_query' => array(
+							array(
+								'key' => 'ttbm_order_id',
+								'value' => $order_id,
+								'compare' => '=',
+							),
+						),
+					));
+					foreach ($booking_ids as $booking_id) {
+						update_post_meta($booking_id, 'ttbm_order_status', $status);
+					}
+				}
+				TTBM_Function::flush_booking_request_cache();
+			}
+			private static function is_wc_order_post($post_id): bool {
+				return function_exists('wc_get_order_types') && in_array(get_post_type($post_id), wc_get_order_types('order-count'), true);
+			}
+			public function release_trashed_order($order_id) {
+				self::set_order_booking_status($order_id, 'trash');
+			}
+			public function restore_untrashed_order($order_id) {
+				$order = wc_get_order($order_id);
+				if ($order) {
+					self::set_order_booking_status($order_id, $order->get_status());
+				}
+			}
+			public function release_trashed_order_post($post_id) {
+				if (self::is_wc_order_post($post_id)) {
+					$this->release_trashed_order($post_id);
+				}
+			}
+			public function restore_untrashed_order_post($post_id) {
+				if (self::is_wc_order_post($post_id)) {
+					$this->restore_untrashed_order($post_id);
+				}
 			}
 			private static function resolve_booking_tour_id($product_id) {
 				$product_id = absint($product_id);
@@ -105,10 +168,29 @@
 					}
 					$requested_tickets[] = array('ticket_name' => $name, 'ticket_qty' => $qty[$i], 'ttbm_date' => $start_date);
 				}
+				/* validate_ticket_availability() checks the departure of each ticket it
+				   is given. Extra services are sold per departure too, so a request with
+				   no ticket rows still has to name a departure the tour runs. */
+				if (empty($requested_tickets) && 'general' === TTBM_Function::get_tour_type($tour_id)) {
+					$date_check = TTBM_Function::validate_booking_date($tour_id, $start_date);
+					if (is_wp_error($date_check)) {
+						wc_add_notice($date_check->get_error_message(), 'error');
+						return false;
+					}
+				}
 				$result = TTBM_Function::validate_ticket_availability($tour_id, $requested_tickets);
 				if (is_wp_error($result)) {
 					wc_add_notice($result->get_error_message(), 'error');
 					return false;
+				}
+				// A hotel tour's tickets are rooms: hold them to the hotel's free rooms.
+				if ($hotel_id && 'hotel' === TTBM_Function::get_tour_type($tour_id)) {
+					$hotel_request = TTBM_Function::hotel_request_from_booking($hotel_info, $requested_tickets);
+					$result = $hotel_request ? TTBM_Function::validate_hotel_room_requests(array($hotel_request)) : true;
+					if (is_wp_error($result)) {
+						wc_add_notice($result->get_error_message(), 'error');
+						return false;
+					}
 				}
 				$service_names = isset($_POST['service_name']) ? array_map('sanitize_text_field', wp_unslash((array) $_POST['service_name'])) : array();
 				$service_qty = isset($_POST['service_qty']) ? array_map('absint', wp_unslash((array) $_POST['service_qty'])) : array();
@@ -257,22 +339,37 @@
 				if (!WC()->cart) {
 					return;
 				}
-				$requested = array();
+				$lines = array();
 				foreach (WC()->cart->get_cart() as $values) {
+					/* A hotel-only line has its own checks (TTBM_Hotel_Booking); it is
+					   collected here so it competes with tour + hotel lines for rooms. */
+					if (!empty($values['ttbm_hotel_booking']) && isset($values['ttbm_hotel_info']) && is_array($values['ttbm_hotel_info'])) {
+						$rooms = array();
+						foreach ((array) ($values['room_ordered_data_info'] ?? array()) as $room_key => $room) {
+							$name = is_array($room) && !empty($room['name']) && is_scalar($room['name']) ? (string) $room['name'] : (string) $room_key;
+							$rooms[$name] = ($rooms[$name] ?? 0) + (is_array($room) ? absint($room['quantity'] ?? 0) : 0);
+						}
+						$lines[] = array('hotel_request' => array(
+							'hotel_id' => absint($values['ttbm_hotel_info']['hotel_id'] ?? 0),
+							'check_in' => (string) ($values['ttbm_hotel_info']['ttbm_checkin_date'] ?? ''),
+							'check_out' => (string) ($values['ttbm_hotel_info']['ttbm_checkout_date'] ?? ''),
+							'rooms' => $rooms,
+						));
+						continue;
+					}
 					$ttbm_id = TTBM_Function::post_id_multi_language($values['ttbm_id'] ?? 0);
 					if (get_post_type($ttbm_id) != TTBM_Function::get_cpt_name()) {
 						continue;
 					}
-					foreach ((array) ($values['ttbm_ticket_info'] ?? array()) as $ticket) {
-						$ticket['ttbm_date'] = $ticket['ttbm_date'] ?? ($values['ttbm_date'] ?? '');
-						$requested[$ttbm_id][] = $ticket;
-					}
+					$lines[] = array(
+						'tour_id' => $ttbm_id,
+						'ticket_info' => $values['ttbm_ticket_info'] ?? array(),
+						'hotel_info' => $values['ttbm_hotel_info'] ?? array(),
+						'date' => (string) ($values['ttbm_date'] ?? ''),
+					);
 				}
-				foreach ($requested as $ttbm_id => $tickets) {
-					$result = TTBM_Function::validate_ticket_availability($ttbm_id, $tickets);
-					if (is_wp_error($result)) {
-						wc_add_notice($result->get_error_message(), 'error');
-					}
+				foreach (TTBM_Function::validate_booking_inventory($lines) as $error) {
+					wc_add_notice($error->get_error_message(), 'error');
 				}
 			}
 			public function checkout_create_order_line_item($item, $cart_item_key, $values) {
@@ -357,28 +454,93 @@
 					$order = wc_get_order($order_id);
 					$order_status = $order->get_status();
 					if ($order_status != 'failed') {
-						//$item_id = current( array_keys( $order->get_items() ) );
+						$bookings = array();
 						foreach ($order->get_items() as $item_id => $item) {
 							if (!self::check_duplicate_order($order_id, $item_id)) {
 								$ttbm_id = TTBM_Global_Function::get_order_item_meta($item_id, '_ttbm_id');
 								$ttbm_id = TTBM_Function::post_id_multi_language($ttbm_id);
 								if (get_post_type($ttbm_id) == TTBM_Function::get_cpt_name()) {
 									$ticket = TTBM_Global_Function::get_order_item_meta($item_id, '_ttbm_ticket_info');
-									$ticket_info = $ticket ? TTBM_Global_Function::data_sanitize($ticket) : [];
 									$hotel = TTBM_Global_Function::get_order_item_meta($item_id, '_ttbm_hotel_info');
-									$hotel_info = $hotel ? TTBM_Global_Function::data_sanitize($hotel) : [];
 									$user = TTBM_Global_Function::get_order_item_meta($item_id, '_ttbm_user_info');
-									$user_info = $user ? TTBM_Global_Function::data_sanitize($user) : [];
 									$service = TTBM_Global_Function::get_order_item_meta($item_id, '_ttbm_service_info');
-									$service_info = $service ? TTBM_Global_Function::data_sanitize($service) : [];
-									self::add_billing_data($ticket_info, $hotel_info, $user_info, $ttbm_id, $order_id);
-									self::add_extra_service_data($service_info, $ttbm_id, $order_id);
+									$bookings[] = array(
+										'ttbm_id' => $ttbm_id,
+										'date' => (string) TTBM_Global_Function::get_order_item_meta($item_id, '_ttbm_date'),
+										'ticket_info' => $ticket ? TTBM_Global_Function::data_sanitize($ticket) : [],
+										'hotel_info' => $hotel ? TTBM_Global_Function::data_sanitize($hotel) : [],
+										'user_info' => $user ? TTBM_Global_Function::data_sanitize($user) : [],
+										'service_info' => $service ? TTBM_Global_Function::data_sanitize($service) : [],
+									);
 								}
 							}
+						}
+						if ($bookings) {
+							self::write_order_bookings($order_id, $bookings);
 						}
 					}
 					do_action('ttbm_send_mail', $order_id);
 					update_post_meta($order_id, 'ttbm_initial_email_send', 'yes');
+				}
+			}
+			/**
+			 * Write an order's booking rows. The cart was checked at checkout
+			 * validation, but another order can take the same seats before this
+			 * one is placed, so the seats are checked again and the rows written
+			 * while holding the booking lock (TTBM_Function::acquire_booking_lock()).
+			 * When the seats are gone the checkout is stopped before payment, the
+			 * way WooCommerce stops it for its own stock (wc_reserve_stock_for_order()).
+			 *
+			 * @param int   $order_id
+			 * @param array $bookings The order's tour lines (see woocommerce_before_thankyou()).
+			 * @throws Exception When the seats are gone or the lock is busy, during a checkout that catches it.
+			 */
+			private static function write_order_bookings($order_id, array $bookings) {
+				$lock = TTBM_Function::acquire_booking_lock();
+				if (is_wp_error($lock)) {
+					self::stop_checkout($lock);
+				}
+				try {
+					if (!is_wp_error($lock)) {
+						$lines = array();
+						foreach ($bookings as $booking) {
+							$lines[] = array(
+								'tour_id' => $booking['ttbm_id'],
+								'ticket_info' => $booking['ticket_info'],
+								'hotel_info' => $booking['hotel_info'],
+								'date' => $booking['date'],
+							);
+						}
+						$errors = TTBM_Function::validate_booking_inventory($lines);
+						if ($errors) {
+							self::stop_checkout(reset($errors));
+						}
+					}
+					foreach ($bookings as $booking) {
+						self::add_billing_data($booking['ticket_info'], $booking['hotel_info'], $booking['user_info'], $booking['ttbm_id'], $order_id);
+						self::add_extra_service_data($booking['service_info'], $booking['ttbm_id'], $order_id);
+					}
+				} finally {
+					if (!is_wp_error($lock)) {
+						TTBM_Function::release_booking_lock();
+					}
+				}
+			}
+			/**
+			 * Stop the checkout that is placing this order, before payment. Both
+			 * checkouts catch an exception thrown from their order-processed hook
+			 * and show its message. Anywhere else nothing would catch it, so the
+			 * booking goes ahead as it did before the re-check.
+			 *
+			 * @throws Exception
+			 */
+			private static function stop_checkout(WP_Error $error) {
+				$message = $error->get_error_message();
+				if (doing_action('woocommerce_store_api_checkout_order_processed') && class_exists('Automattic\WooCommerce\StoreApi\Exceptions\RouteException')) {
+					throw new Automattic\WooCommerce\StoreApi\Exceptions\RouteException(esc_html($error->get_error_code()), esc_html($message), 409);
+				}
+				if (doing_action('woocommerce_store_api_checkout_order_processed') || (doing_action('woocommerce_checkout_order_processed') && defined('WOOCOMMERCE_CHECKOUT') && WOOCOMMERCE_CHECKOUT)) {
+					throw new Exception(esc_html($message));
 				}
 			}
 			public function order_status_changed($order_id) {
@@ -732,9 +894,13 @@
 
 //                        $key = str_replace(' ', '', $_ticket['ticket_name']);
                         $room_name_key = preg_replace('/[^A-Za-z0-9]/', '', $_ticket['ticket_name'] );
+                        // Non-Latin names reduce to "" and would overwrite each other.
+                        $room_name_key = $room_name_key !== '' ? $room_name_key : (string) $_ticket['ticket_name'];
                         $order_description[$room_name_key] = [
                             'quantity' => (int) $_ticket['ticket_qty'],
                             'price'    => (float) $_ticket['ticket_price'],
+                            // The key above is empty for non-Latin names; room counting matches on this.
+                            'name'     => (string) $_ticket['ticket_name'],
                         ];
 					}
 

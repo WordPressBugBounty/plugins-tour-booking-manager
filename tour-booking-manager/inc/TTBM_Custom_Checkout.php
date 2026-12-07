@@ -378,6 +378,14 @@
 					$hotel_info['ttbm_checkin_date'] = $dates[0];
 					$hotel_info['ttbm_checkout_date'] = $dates[1];
 					$hotel_info['ttbm_hotel_num_of_day'] = (int) date_create($dates[0])->diff(date_create($dates[1]))->days;
+					// A hotel tour's tickets are rooms: hold them to the hotel's free rooms.
+					if ('hotel' === TTBM_Function::get_tour_type($tour_id) && method_exists('TTBM_Function', 'validate_hotel_room_requests')) {
+						$hotel_request = TTBM_Function::hotel_request_from_booking($hotel_info, $ticket_info);
+						$rooms_check = $hotel_request ? TTBM_Function::validate_hotel_room_requests(array($hotel_request)) : true;
+						if (is_wp_error($rooms_check)) {
+							return $rooms_check;
+						}
+					}
 				}
 				$total = $this->calculate_total($tour_id, $ticket_info, $hotel_info, $service_info);
 				if (is_wp_error($total)) {
@@ -436,7 +444,10 @@
 				do_action('ttbm_custom_order_created', $order_id, $tour_id);
 				// Free booking — confirm immediately.
 				if ($total <= 0) {
-					$this->finalize_order($order_id, 'publish', 'free');
+					$finalized = $this->finalize_order($order_id, 'publish', 'free', true);
+					if (is_wp_error($finalized)) {
+						return $this->fail_unbooked_order($order_id, $finalized);
+					}
 					return array(
 						'order_id' => $order_id,
 						'order_key' => $order_key,
@@ -447,7 +458,10 @@
 				// pending; the admin confirms manually once the payment arrives.
 				$payment_url = $gateway->get_payment_url($this->payment_args($order_id, $tour_id, $total, $customer, $gateway_id, $order_key));
 				if ($payment_url === null) {
-					$this->finalize_order($order_id, 'pending', $gateway_id);
+					$finalized = $this->finalize_order($order_id, 'pending', $gateway_id, true);
+					if (is_wp_error($finalized)) {
+						return $this->fail_unbooked_order($order_id, $finalized);
+					}
 					return array(
 						'order_id' => $order_id,
 						'order_key' => $order_key,
@@ -594,6 +608,9 @@
 						return;
 					}
 					wp_update_post(array('ID' => $order_id, 'post_status' => 'cancelled'));
+					// An Offline order already has booking rows holding its seats; release them.
+					self::propagate_status($order_id, TTBM_Custom_Order_CPT::booking_status('cancelled'));
+					do_action('ttbm_custom_order_status_changed', $order_id, 'cancelled', 'pending');
 					$tour_id = (int) get_post_meta($order_id, '_ttbm_tour_id', true);
 					$this->redirect_with_notice(get_permalink($tour_id), 'cancelled', $order_id, $order_key);
 				}
@@ -606,21 +623,27 @@
 			 * Set the order status and create the ttbm_booking / ttbm_service_booking
 			 * records (idempotent — safe to call again on a replayed return URL).
 			 *
-			 * @param int    $order_id    ttbm_custom_order post ID.
-			 * @param string $post_status pending | processing | publish (completed).
-			 * @param string $gateway_id  Gateway id, or 'free'.
+			 * @param int    $order_id        ttbm_custom_order post ID.
+			 * @param string $post_status     pending | processing | publish (completed).
+			 * @param string $gateway_id      Gateway id, or 'free'.
+			 * @param bool   $check_inventory Re-check the seats before writing them. On for
+			 *                                a checkout that has not taken payment; off for a
+			 *                                paid gateway return and an admin confirming by hand.
+			 * @return true|WP_Error WP_Error (order left unchanged) when the seats were
+			 *                       taken in the meantime or the booking lock was busy.
 			 */
-			public function finalize_order($order_id, $post_status, $gateway_id) {
+			public function finalize_order($order_id, $post_status, $gateway_id, $check_inventory = false) {
+				$created = $this->write_booking_records($order_id, $post_status, $gateway_id, $check_inventory);
+				if (is_wp_error($created)) {
+					return $created;
+				}
 				wp_update_post(array('ID' => $order_id, 'post_status' => $post_status));
 				update_post_meta($order_id, '_ttbm_payment_gateway', $gateway_id);
-				$existing = get_post_meta($order_id, '_ttbm_booking_ids', true);
-				if (!empty($existing)) {
+				if (!$created) {
 					// Bookings already created (e.g. replayed return URL) — only align their status.
 					self::propagate_status($order_id, TTBM_Custom_Order_CPT::booking_status($post_status));
-					return;
+					return true;
 				}
-				$booking_ids = $this->create_booking_records($order_id, TTBM_Custom_Order_CPT::booking_status($post_status), $gateway_id);
-				update_post_meta($order_id, '_ttbm_booking_ids', $booking_ids);
 				// Skipped once TTBM_Custom_Order_Mail is active and listening on
 				// the hook fired immediately below — its templated created/paid
 				// emails replace this bare inline one, never both.
@@ -628,6 +651,63 @@
 					$this->send_order_email($order_id);
 				}
 				do_action('ttbm_custom_order_status_changed', $order_id, $post_status, 'pending');
+				return true;
+			}
+			/**
+			 * Create the order's booking records unless it has them already.
+			 *
+			 * A seat is taken once its record exists, so the records are written,
+			 * after an optional last check of the seats, while holding the booking
+			 * lock (TTBM_Function::acquire_booking_lock()). Another checkout can then
+			 * neither take the same seats between the check and the write nor
+			 * write this order's records a second time.
+			 *
+			 * @return bool|WP_Error true when the records were written now, false
+			 *                       when the order already had them.
+			 */
+			private function write_booking_records($order_id, $post_status, $gateway_id, $check_inventory) {
+				$lock = TTBM_Function::acquire_booking_lock();
+				if (is_wp_error($lock)) {
+					if ($check_inventory) {
+						return $lock;
+					}
+					// A paid or admin-confirmed order is recorded even when the lock is busy.
+					$lock = false;
+				}
+				try {
+					wp_cache_delete($order_id, 'post_meta');
+					if (!empty(get_post_meta($order_id, '_ttbm_booking_ids', true))) {
+						return false;
+					}
+					if ($check_inventory) {
+						$hotel_info = get_post_meta($order_id, '_ttbm_hotel_info', true);
+						$errors = TTBM_Function::validate_booking_inventory(array(array(
+							'tour_id' => (int) get_post_meta($order_id, '_ttbm_tour_id', true),
+							'ticket_info' => (array) get_post_meta($order_id, '_ttbm_ticket_info', true),
+							'hotel_info' => is_array($hotel_info) ? $hotel_info : array(),
+							'date' => (string) get_post_meta($order_id, '_ttbm_date', true),
+						)));
+						if ($errors) {
+							return reset($errors);
+						}
+					}
+					$booking_ids = $this->create_booking_records($order_id, TTBM_Custom_Order_CPT::booking_status($post_status), $gateway_id);
+					update_post_meta($order_id, '_ttbm_booking_ids', $booking_ids);
+					return true;
+				} finally {
+					if (false !== $lock) {
+						TTBM_Function::release_booking_lock();
+					}
+				}
+			}
+			/**
+			 * Mark an order that could not be booked as failed and pass the reason
+			 * on to the customer. The order keeps what was asked for, for the admin.
+			 */
+			private function fail_unbooked_order($order_id, WP_Error $error) {
+				wp_update_post(array('ID' => $order_id, 'post_status' => 'failed'));
+				update_post_meta($order_id, '_ttbm_failure_reason', $error->get_error_message());
+				return $error;
 			}
 			/**
 			 * Port of TTBM_Woocommerce::add_billing_data() + add_extra_service_data(),
@@ -721,7 +801,69 @@
 						'ttbm_user_id' => $user_id,
 					));
 				}
+				if ($hotel_id) {
+					$this->create_hotel_booking_record($order_id, $hotel_info, $ticket_info, $gateway_id);
+				}
 				return $booking_ids;
+			}
+			/**
+			 * Hotel booking record for a tour + hotel order -- what the WooCommerce
+			 * flow writes in TTBM_Woocommerce::ttbm_hotel_booking_info_with_travel().
+			 * Without it rooms sold through this checkout were never counted as
+			 * booked. The record holds its rooms only while this order's status
+			 * does (TTBM_Global_Function::hotel_booking_holds_inventory()).
+			 */
+			private function create_hotel_booking_record($order_id, $hotel_info, $ticket_info, $gateway_id) {
+				$hotel_id = absint($hotel_info['hotel_id'] ?? 0);
+				if (!$hotel_id || 'ttbm_hotel' !== get_post_type($hotel_id)) {
+					return 0;
+				}
+				$num_of_day = !empty($hotel_info['ttbm_hotel_num_of_day']) ? max(1, absint($hotel_info['ttbm_hotel_num_of_day'])) : 1;
+				$rooms = array();
+				$price = 0.0;
+				foreach ($ticket_info as $ticket) {
+					if (!is_array($ticket) || !isset($ticket['ticket_name'], $ticket['ticket_qty']) || !is_scalar($ticket['ticket_name']) || absint($ticket['ticket_qty']) < 1) {
+						continue;
+					}
+					$name = (string) $ticket['ticket_name'];
+					$qty = absint($ticket['ticket_qty']);
+					$room_price = isset($ticket['ticket_price']) && is_numeric($ticket['ticket_price']) ? (float) $ticket['ticket_price'] : 0.0;
+					$key = preg_replace('/[^A-Za-z0-9]/', '', $name);
+					$rooms[$key !== '' ? $key : $name] = array('quantity' => $qty, 'price' => $room_price, 'name' => $name);
+					$price += $room_price * $qty * $num_of_day;
+				}
+				if (empty($rooms)) {
+					return 0;
+				}
+				$record_id = wp_insert_post(array(
+					'post_title' => 'Hotel Booking #' . $order_id,
+					'post_type' => 'ttbm_hotel_booking',
+					'post_status' => 'publish',
+				));
+				if (is_wp_error($record_id) || !$record_id) {
+					return 0;
+				}
+				$meta = array(
+					'_ttbm_hotel_booking_order_id' => $order_id,
+					'_ttbm_hotel_booking_source' => 'custom',
+					'_ttbm_hotel_booking_date' => current_time('mysql'),
+					'_ttbm_hotel_booking_status' => 'In Progress',
+					'_ttbm_hotel_booking_customer_id' => (int) get_post_meta($order_id, '_ttbm_customer_id', true),
+					'_ttbm_hotel_booking_customer_name' => (string) get_post_meta($order_id, '_ttbm_customer_name', true),
+					'_ttbm_hotel_booking_customer_email' => (string) get_post_meta($order_id, '_ttbm_customer_email', true),
+					'_ttbm_hotel_booking_room_info' => $rooms,
+					'_ttbm_hotel_booking_checkin_date' => (string) ($hotel_info['ttbm_checkin_date'] ?? ''),
+					'_ttbm_hotel_booking_checkout_date' => (string) ($hotel_info['ttbm_checkout_date'] ?? ''),
+					'_ttbm_hotel_booking_days' => $num_of_day,
+					'_ttbm_hotel_booking_price' => $price,
+					'_ttbm_hotel_id' => $hotel_id,
+					'_ttbm_hotel_title' => get_the_title($hotel_id),
+					'_ttbm_hotel_booking_payment_method' => $gateway_id,
+				);
+				foreach ($meta as $meta_key => $meta_value) {
+					update_post_meta($record_id, $meta_key, $meta_value);
+				}
+				return $record_id;
 			}
 			/**
 			 * Align the ttbm_booking / ttbm_service_booking records with an order
