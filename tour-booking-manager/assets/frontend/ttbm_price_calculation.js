@@ -224,7 +224,7 @@ function ttbm_multi_attendee_form(parentTr, qty) {
                 for (let i = formLength; i < qty; i++) {
                     appendTarget.append(form_copy).find('.ttbm_attendee_form_item:last-child').slideDown(250).promise().done(function () {
                         let current_item = appendTarget.find('.ttbm_attendee_form_item:last-child');
-                        current_item.find('.form_title_text').html(name);
+                        current_item.find('.form_title_text').text(name || '');
                         current_item.find('.ttbm_attendee_title').html(i + 1);
                         if (target_tr.find('[name="ticket_qroup_qty[]"]').length > 0) {
                             let group_qty = parseInt(target_tr.find('[name="ticket_qroup_qty[]"]').val());
@@ -294,8 +294,11 @@ function ttbm_partial_payment_job(parent, total) {
     }
 }
 
+// Ticket rows (default table) and ticket cards (Smart theme) both carry the shared-pool data.
+var TTBM_SHARED_TICKET_ROW = '.ttbm_ticket_row, .ttbm_smart_ticket_card';
+
 function ttbmGetSharedCapacityRows(parent) {
-    return parent.find('.ttbm_ticket_row[data-shared-capacity-enabled="1"]');
+    return parent.find(TTBM_SHARED_TICKET_ROW).filter('[data-shared-capacity-enabled="1"]');
 }
 
 function ttbmGetSharedCapacityAvailable(parent) {
@@ -325,7 +328,7 @@ function ttbmGetSharedSelectedQty(parent, currentRow) {
 }
 
 function ttbmConstrainSharedCapacity(target, value, parent) {
-    let row = target.closest('.ttbm_ticket_row');
+    let row = target.closest(TTBM_SHARED_TICKET_ROW);
     if (!row.length || row.attr('data-shared-capacity-enabled') !== '1') {
         return value;
     }

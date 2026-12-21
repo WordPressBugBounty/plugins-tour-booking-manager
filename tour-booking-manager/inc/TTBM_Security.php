@@ -10,8 +10,14 @@ if (!class_exists('TTBM_Security')) {
 			return array('ttbm_booking', 'ttbm_service_booking', 'ttbm_custom_order', 'ttbm_hotel_booking', 'ttbm_ahistory', 'ttbm_reg_form');
 		}
 
+		/**
+		 * Keys that core's Custom Fields (meta[] on save, the add-meta AJAX) must not write.
+		 * link_wc_product / link_ttbm_id tie a tour or hotel to its hidden WooCommerce
+		 * product, and check_if_run_once records that the product was made; the plugin
+		 * writes all of them itself.
+		 */
 		public static function protected_meta($protected, $meta_key, $meta_type) {
-			if ('post' === $meta_type && in_array($meta_key, array('ttbm_theme_file', 'ttbm_hotel_template'), true)) {
+			if ('post' === $meta_type && in_array($meta_key, array('ttbm_theme_file', 'ttbm_hotel_template', 'link_wc_product', 'link_ttbm_id', 'check_if_run_once'), true)) {
 				return true;
 			}
 			return $protected;
@@ -35,6 +41,35 @@ if (!class_exists('TTBM_Security')) {
 				'edit_published_posts', 'create_posts',
 			), 'manage_options');
 			return $args;
+		}
+
+		/**
+		 * Whether the current visitor may see a guide, place, hotel or tour at all:
+		 * right post type, and published (or private and readable by this user).
+		 */
+		public static function can_view_post($post_id, $post_type): bool {
+			$post_id = absint($post_id);
+			if (!$post_id || $post_type !== get_post_type($post_id)) {
+				return false;
+			}
+			$status = get_post_status($post_id);
+			return 'publish' === $status || ('private' === $status && current_user_can('read_post', $post_id));
+		}
+
+		/**
+		 * Whether the body of that post may be printed. Templates that read post_content or
+		 * post_excerpt with get_post_field() bypass core's password form, so they must ask here.
+		 */
+		public static function can_view_post_body($post_id, $post_type): bool {
+			return self::can_view_post($post_id, $post_type) && !post_password_required(absint($post_id));
+		}
+
+		/** Submitted IDs reduced to posts of that type which the current user may read. */
+		public static function readable_post_ids($ids, $post_type): array {
+			$ids = array_unique(array_filter(array_map('absint', array_filter((array) $ids, 'is_scalar'))));
+			return array_values(array_filter($ids, static function ($id) use ($post_type) {
+				return $post_type === get_post_type($id) && current_user_can('read_post', $id);
+			}));
 		}
 
 		/** Core REST permits reading published posts regardless of their edit capability. */
